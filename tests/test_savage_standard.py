@@ -138,6 +138,25 @@ class TestBreakthrough(unittest.TestCase):
                             artifact_dir=os.path.join(FIX, "breakthrough-artifacts-swapped"))
         self.assertEqual(out["verdict"], "REJECTED")
 
+    def test_provenance_firewall_leg_fails_when_it_refuses(self):
+        # RT-SS-2: with every source rewritten to a self-asserted
+        # value, the firewall leg previously reported "pass" while
+        # its own detail counted 9 refused records. It must fail.
+        bad = copy.deepcopy(self.book)
+        for recs in bad.values():
+            for rec in recs:
+                rec["source"] = "self"
+        out = verify.verify(bad, bound_laws=self.laws)
+        leg = [l for l in out["legs"] if l["name"] == "provenance-firewall"][0]
+        self.assertEqual(leg["status"], "fail")
+        self.assertIn("9 record(s) refused", leg["detail"])
+
+    def test_provenance_firewall_leg_passes_on_genuine_book(self):
+        out = verify.verify(self.book, bound_laws=self.laws)
+        leg = [l for l in out["legs"] if l["name"] == "provenance-firewall"][0]
+        self.assertEqual(leg["status"], "pass")
+        self.assertIn("0 record(s) refused", leg["detail"])
+
 
 class TestSiaV6Manifest(unittest.TestCase):
     def setUp(self):
@@ -176,13 +195,50 @@ class TestCeros(unittest.TestCase):
     def test_genuine_receipt_structural(self):
         out = verify.verify(self.receipt)
         self.assertEqual(out["verdict"], "VERIFIED-STRUCTURAL")
+        # RT-SS-1 fix: the signature leg is really verified now (it
+        # asserted "unverifiable" before the fix); the verdict stays
+        # VERIFIED-STRUCTURAL because the signed-core-form leg honestly
+        # reports itself unverifiable — reconstruction is not a check.
         sig = [l for l in out["legs"] if l["name"] == "mldsa87-signature"][0]
-        self.assertEqual(sig["status"], "unverifiable")
+        self.assertEqual(sig["status"], "pass")
 
     def test_edited_verdict_rejected(self):
         bad = copy.deepcopy(self.receipt)
         bad["verdict"] = "PROMOTE"  # unsigned edit: total no longer matches dims? total unchanged...
         bad["total"] = 30
+        out = verify.verify(bad)
+        self.assertEqual(out["verdict"], "REJECTED")
+
+    def test_signature_leg_genuinely_passes(self):
+        # RT-SS-1: the ML-DSA-87 leg is really recomputed now (the
+        # package ships its own FIPS 204 verifier), not declared
+        # unverifiable. The signed-core-form leg no longer prints
+        # "pass" for a reconstruction that compares against nothing.
+        out = verify.verify(self.receipt)
+        sig = [l for l in out["legs"] if l["name"] == "mldsa87-signature"][0]
+        self.assertEqual(sig["status"], "pass")
+        core = [l for l in out["legs"] if l["name"] == "signed-core-form"][0]
+        self.assertEqual(core["status"], "unverifiable")
+        self.assertEqual(out["verdict"], "VERIFIED-STRUCTURAL")
+
+    def test_forged_promotion_rejected(self):
+        # The exact RT-SS-1 probe: verdict flipped REJECT -> PROMOTE,
+        # one dimension inflated, total adjusted to stay consistent,
+        # original (now stale) signature left untouched. Before the
+        # fix this verified identically to the genuine receipt.
+        bad = copy.deepcopy(self.receipt)
+        bad["verdict"] = "PROMOTE"
+        bad["dimensions"]["identity"] = 25
+        bad["total"] = 33
+        out = verify.verify(bad)
+        self.assertEqual(out["verdict"], "REJECTED")
+        sig = [l for l in out["legs"] if l["name"] == "mldsa87-signature"][0]
+        self.assertEqual(sig["status"], "fail")
+
+    def test_garbage_signature_rejected(self):
+        bad = copy.deepcopy(self.receipt)
+        bad["falconSignature"]["signatureHex"] = "00" * 4627
+        bad["signature"] = bad["falconSignature"]["signatureHex"]
         out = verify.verify(bad)
         self.assertEqual(out["verdict"], "REJECTED")
 

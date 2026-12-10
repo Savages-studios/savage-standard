@@ -496,15 +496,25 @@ the component table, Metrics, and "What is NOT true".
   says so, and the raw request/response artifacts (scenario_state /
   display_predictions) were not independently re-scored in this build.
 
-- **CEROS signatures are NOT cryptographically verified here.** ML-DSA-87
-  (FIPS 204) has no verifier in the Python standard library and the
-  zero-dependency law forbids adding one. The adapter recomputes the
-  receipt's shape, dimension total, and the exact signed-core byte form,
-  and reports the signature leg UNVERIFIABLE (verdict
-  VERIFIED-STRUCTURAL). The fixture receipt was confirmed genuine by the
-  producer's own `verifyReceipt` at mint time; an outsider who needs the
-  cryptographic leg today must run the producer's Node verifier. A
-  Savage-original ML-DSA verifier is a named future build.
+- **CEROS signatures ARE cryptographically verified here (RT-SS-1 fix,
+  2026-12-09).** ML-DSA-87 (FIPS 204) has no verifier in the Python
+  standard library, so this package now ships its own Savage-original
+  verify-only implementation (`savage_standard/mldsa.py`, stdlib
+  SHAKE128/256 via hashlib, no new dependencies). The adapter
+  recomputes the receipt's shape, dimension total, and the exact
+  signed-core byte form, and the `mldsa87-signature` leg really
+  verifies the signature over those bytes: the genuine fixture receipt
+  passes, and the red-team forgery (verdict flipped REJECT→PROMOTE,
+  an inflated dimension, an adjusted total, the stale original
+  signature) is REJECTED — before the fix it verified identically to
+  the genuine receipt. The `signed-core-form` leg no longer prints
+  "pass" for a reconstruction that compares against nothing; it
+  reports UNVERIFIABLE and defers to the signature leg. The verdict
+  therefore stays VERIFIED-STRUCTURAL for a genuine receipt. What the
+  leg does NOT decide is issuer trust: the public key is the one the
+  receipt carries (as in the producer's own `verifyReceipt`); whether
+  that key belongs to a trusted issuer is the operator's registry
+  question, unchanged.
 - **SIA-v6 per-record HMACs are NOT verifiable from artifacts.** The
   producer verifies each record's MAC in-process and persists only the
   `hmac_valid` boolean; the MAC itself is never stored. The adapter
@@ -525,8 +535,9 @@ the component table, Metrics, and "What is NOT true".
   implementation is not constant-time.** RSASSA-PKCS1-v1_5/SHA-256 was
   chosen because it is exactly implementable and provable with stdlib
   integer math (and cross-checks against OpenSSL); it does not advance
-  the ML-DSA-87 leg named in CEROS receipts, which remains not-built
-  for the same stdlib reason as before. Signing runs locally on the
+  the ML-DSA-87 leg named in CEROS receipts (that leg is verification
+  only, built 2026-12-09 in `savage_standard/mldsa.py`; no ML-DSA
+  signing exists here). Signing runs locally on the
   operator's machine; the private-exponent timing exposure of a local
   offline tool is accepted and stated, not hidden.
 - **There is still no trusted timestamp.** A signature binds
