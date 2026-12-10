@@ -18,7 +18,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
-from . import canonical
+from . import canonical, mldsa
 
 
 @dataclass
@@ -447,7 +447,13 @@ def verify_breakthrough(book: dict, bound_laws: dict | None = None,
                               "rejected": rejected}
     r.legs.append(Leg("evidence-digests", "pass" if all_digests_ok else "fail",
                       "every record digest recomputed over the fixed-order canonical form"))
-    r.legs.append(Leg("provenance-firewall", "pass",
+    # RT-SS-2 (2026-12-09): this leg previously reported "pass"
+    # unconditionally, even when its own detail counted refused
+    # records. A firewall that refused records has done its job *and*
+    # the book is tainted: the leg fails, so the refusal can never be
+    # mistaken for a clean pass.
+    r.legs.append(Leg("provenance-firewall",
+                      "fail" if total_rejected else "pass",
                       f"{total_rejected} record(s) refused by the dialect's own provenance rules"))
     for cid, s in summaries.items():
         if s["score"] is None:
@@ -563,8 +569,16 @@ def verify_ceros(receipt: dict) -> DialectResult:
         ("dimensions", {d: dims.get(d) for d in _DIMENSIONS}),
         ("evaluatedAt", receipt.get("evaluatedAt")),
     ])
-    r.legs.append(Leg("signed-core-form", "pass" if shape_ok else "fail",
-                      f"signed core reconstructed byte-exactly ({len(core)} chars)"))
+    # RT-SS-1 (2026-12-09): reconstruction is not a check — there is
+    # nothing in the receipt to compare the reconstructed core against
+    # except the signature itself. This leg therefore never prints
+    # "pass": it reports the byte form as unverifiable on its own, and
+    # the binding is proven (or not) by the mldsa87-signature leg
+    # below, which recomputes over exactly these bytes.
+    r.legs.append(Leg("signed-core-form", "unverifiable" if shape_ok else "fail",
+                      f"signed core reconstructed byte-exactly ({len(core)} chars) in the "
+                      "producer's fixed field order; reconstruction alone proves nothing — "
+                      "authenticity is decided by the mldsa87-signature leg over these bytes"))
     falcon = receipt.get("falconSignature") or {}
     sig_hex = falcon.get("signatureHex")
     sig_shape = (isinstance(falcon.get("scheme"), str) and bool(falcon.get("scheme"))
@@ -574,10 +588,36 @@ def verify_ceros(receipt: dict) -> DialectResult:
                  and receipt.get("signature") == sig_hex)
     r.legs.append(Leg("signature-shape", "pass" if sig_shape else "fail",
                       "falconSignature present; receipt.signature mirrors signatureHex"))
-    r.legs.append(Leg("mldsa87-signature", "unverifiable",
-                      "ML-DSA-87 (FIPS 204) has no verifier in the Python standard library; "
-                      "signature validity itself is NOT checked here — verify with the producer's "
-                      "verifyReceipt under Node for the cryptographic leg"))
+    # RT-SS-1: the cryptographic leg is now really checked, by the
+    # package's own FIPS 204 ML-DSA-87 verifier (savage_standard.mldsa,
+    # stdlib-only). Any edit to verdict, dimensions, total,
+    # candidateId or evaluatedAt after signing fails this leg, so a
+    # forged receipt no longer verifies like the genuine one. The
+    # public key is the one the receipt itself carries (as in the
+    # producer's verifyReceipt); issuer trust — whether that key
+    # belongs to a trusted issuer — remains the operator's registry
+    # question, exactly as it is for the producer.
+    if falcon.get("scheme") != "ML-DSA-87":
+        r.legs.append(Leg("mldsa87-signature", "unverifiable",
+                          f"signature scheme {falcon.get('scheme')!r} is not ML-DSA-87; "
+                          "no verifier for it ships in this package"))
+    else:
+        try:
+            sig_bytes = bytes.fromhex(sig_hex or "")
+            pk_bytes = bytes.fromhex(falcon.get("publicKeyHex") or "")
+        except (ValueError, TypeError):
+            sig_bytes = pk_bytes = b""
+        if len(sig_bytes) != mldsa.SIG_BYTES or len(pk_bytes) != mldsa.PK_BYTES:
+            r.legs.append(Leg("mldsa87-signature", "fail",
+                              "signature/public-key bytes are not ML-DSA-87 sized "
+                              f"(sig {len(sig_bytes)} B, pk {len(pk_bytes)} B)"))
+        else:
+            ok = mldsa.verify(pk_bytes, core.encode("utf-8"), sig_bytes)
+            r.legs.append(Leg("mldsa87-signature", "pass" if ok else "fail",
+                              "ML-DSA-87 (FIPS 204) signature recomputed over the signed core "
+                              "by savage_standard.mldsa: " + ("valid" if ok else
+                              "INVALID — the signed fields do not match this signature "
+                              "(tampered after signing, or signed by another key)")))
     return r
 
 
