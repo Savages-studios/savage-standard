@@ -9,12 +9,12 @@ name: claim-gate
 # Reuse from another estate repo:
 #   jobs:
 #     claim-gate:
-#       uses: Savages-studios/savage-standard/.github/workflows/claim-gate.yml@main
+#       uses: Savages-studios/savage-standard/.github/workflows/claim-gate.yml@<commit-sha>
 #       with:
 #         attestation-path: path/to/attestation.json   # optional
-# (A reusable workflow's checkout is the CALLER's repository, so the
-# gate runs over the caller's tree; the savage-standard package itself
-# is fetched from the pinned ref below to provide the gate.)
+# The gate reads the caller's tree and runs from a separate checkout at
+# the revision of this workflow. GitHub.com supplies that revision in
+# the job context for direct runs and reusable workflow calls.
 
 on:
   workflow_call:
@@ -35,28 +35,50 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   claim-gate:
     runs-on: ubuntu-latest
     steps:
       - name: Check out the tree to gate
         uses: actions/checkout@v4
+        with:
+          path: caller/${{ github.repository }}
+          persist-credentials: false
       - name: Check out savage-standard (the gate itself)
         uses: actions/checkout@v4
         with:
-          repository: Savages-studios/savage-standard
-          ref: main
-          path: .claim-gate/savage-standard
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: verifier
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Run the claim gate
+        working-directory: verifier
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+          ATTESTATION_PATH: ${{ inputs.attestation-path }}
+          GT_BUDGET: ${{ inputs.gt-budget || 0 }}
         run: |
-          ATT=""
-          if [ -n "${{ inputs.attestation-path }}" ]; then
-            ATT="--attestation ${{ inputs.attestation-path }}"
+          if [[ -z "$WORKFLOW_REPOSITORY" || ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ || "$(git rev-parse HEAD)" != "$WORKFLOW_SHA" ]]; then
+            echo "::error::Could not verify the checkout against the workflow revision."
+            exit 1
           fi
-          PYTHONPATH=.claim-gate/savage-standard python3 -m savage_standard.cli gate . $ATT --gt-budget "${{ inputs.gt-budget || 0 }}"
+
+          caller_tree="$GITHUB_WORKSPACE/caller/$GITHUB_REPOSITORY"
+          args=(gate "$caller_tree" --gt-budget "$GT_BUDGET")
+          if [[ -n "$ATTESTATION_PATH" ]]; then
+            if [[ "$ATTESTATION_PATH" != /* ]]; then
+              ATTESTATION_PATH="$caller_tree/$ATTESTATION_PATH"
+            fi
+            args+=(--attestation "$ATTESTATION_PATH")
+          fi
+          python3 -m savage_standard.cli "${args[@]}"
   gate-tests:
     # The gate's own planted controls (BAD fixture must fail naming
     # both planted failures; CLEAN fixture must pass) plus the full
@@ -65,10 +87,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: Savages-studios/savage-standard
-          ref: main
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Run the savage-standard suite
-        run: python3 -m unittest discover -s tests
+        env:
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [[ -z "$WORKFLOW_REPOSITORY" || ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ || "$(git rev-parse HEAD)" != "$WORKFLOW_SHA" ]]; then
+            echo "::error::Could not verify the checkout against the workflow revision."
+            exit 1
+          fi
+          python3 -m unittest discover -s tests
